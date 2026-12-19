@@ -1,6 +1,8 @@
 import os
 import re
+import hmac
 import uuid
+import tempfile
 import json
 import sqlite3
 import smtplib
@@ -29,7 +31,7 @@ CORS(
             "origins": "*",
             "methods": ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
             "allow_headers": [
-                "Content-Type", "Authorization", "X-Request-Id", "Idempotency-Key", 
+                "Content-Type", "Authorization", "X-API-Key", "X-Request-Id", "Idempotency-Key", 
                 "Accept", "X-Admin-Key", "Origin", "X-Payload-Encrypted", 
                 "X-Client-Encryption", "X-Encryption-Key-Id", "X-Encryption-Key-Fingerprint"
             ],
@@ -51,8 +53,9 @@ MYSQL_PASSWORD = os.environ.get("MYSQL_PASSWORD") or _DEFAULT_AIVEN_PASS
 MYSQL_DATABASE = os.environ.get("MYSQL_DATABASE") or "defaultdb"
 MYSQL_URL = os.environ.get("MYSQL_URL") or os.environ.get("DATABASE_URL")
 DATABASE_URL = os.environ.get("DATABASE_URL")
-LOCAL_SQLITE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "neoserve.db")
-BROCHURE_PDF_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "Neoserve_Projects_Brochure.pdf")
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOCAL_SQLITE_PATH = os.path.join(tempfile.gettempdir(), "neoserve.db") if os.environ.get("VERCEL") else os.path.join(_BASE_DIR, "neoserve.db")
+BROCHURE_PDF_PATH = os.path.join(_BASE_DIR, "static", "Neoserve_Projects_Brochure.pdf")
 
 # ---------------------------------------------------------------------------
 # Database Abstraction (MySQL Native with PostgreSQL and Resilient SQLite Fallback)
@@ -62,7 +65,12 @@ class DatabaseManager:
         self.mode = "sqlite"
         self.active_db = MYSQL_DATABASE
         self._test_connection()
-        self.init_schema()
+        try:
+            self.init_schema()
+        except Exception as e:
+            print(f"[DatabaseManager] Schema init failed in {self.mode} mode ({e}). Falling back to SQLite.")
+            self.mode = "sqlite"
+            self.init_schema()
 
     def _test_connection(self):
         # 1. Try MySQL Connection First
@@ -856,6 +864,9 @@ class EmailService:
         return bool(self.smtp_host and self.smtp_user and self.smtp_password)
 
     def send_async(self, to_email, subject, html_content, email_type="LEAD_NOTIFICATION"):
+        if os.environ.get("VERCEL"):
+            self._send_worker(to_email, subject, html_content, email_type)
+            return
         thread = threading.Thread(
             target=self._send_worker,
             args=(to_email, subject, html_content, email_type),
@@ -1149,6 +1160,17 @@ def rfc9457_error(title, status_code, detail, error_type=None, invalid_params=No
         payload["errors"] = invalid_params
     return jsonify(payload), status_code
 
+_PUBLIC_PATHS = {"/", "/api/health", "/api/v1/health"}
+
+def _extract_api_key():
+    api_key = request.headers.get("X-API-Key", "").strip()
+    if api_key:
+        return api_key
+    auth_header = request.headers.get("Authorization", "").strip()
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    return ""
+
 @app.before_request
 def handle_before_request():
     g.request_id = request.headers.get("X-Request-Id") or f"req_{uuid.uuid4().hex[:12]}"
@@ -1156,6 +1178,17 @@ def handle_before_request():
     g.decrypted_data = None
     if request.method == "OPTIONS":
         return jsonify({"status": "OK"}), 200
+
+    # Enforce API key authentication when API_KEY is configured
+    expected_key = os.environ.get("API_KEY", "").strip()
+    if expected_key and request.path not in _PUBLIC_PATHS:
+        provided_key = _extract_api_key()
+        if not provided_key or not hmac.compare_digest(provided_key, expected_key):
+            return rfc9457_error(
+                "Unauthorized",
+                401,
+                "Missing or invalid API key. Provide it via 'X-API-Key' or 'Authorization: Bearer <API_KEY>'."
+            )
 
     # Auto-decrypt if encrypted payload is submitted
     is_enc_header = request.headers.get("X-Payload-Encrypted", "").lower() in ("true", "1")
@@ -1217,6 +1250,7 @@ def health_check():
         "databaseEngine": db.mode,
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "smtpConfigured": email_service.is_configured(),
+        "apiKeyRequired": bool(os.environ.get("API_KEY", "").strip()),
         "brochureAvailable": os.path.exists(BROCHURE_PDF_PATH)
     }), 200
 
